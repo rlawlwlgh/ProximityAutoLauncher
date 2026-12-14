@@ -2,11 +2,25 @@
 #include <Servo.h>
 #include <Adafruit_NeoPixel.h>
 
+// D7 버튼, D8 릴레이, A3 부저
+constexpr uint8_t BUTTON_PIN = 7;
+constexpr uint8_t RELAY_PIN = 8;
+constexpr uint8_t BUZZER_PIN = A3;
+constexpr unsigned long BUTTON_DEBOUNCE_MS = 30;
+constexpr unsigned long BEEP_PERIOD_MS = 3000;
+constexpr unsigned long BEEP_LENGTH_MS = 100;
+constexpr bool PASSIVE_BUZZER = true;
+constexpr unsigned long BUZZER_HALF_PERIOD_US = 500;
+
+// 서보와 가변저항
 constexpr uint8_t SERVO9_PIN = 9;
 constexpr uint8_t SERVO10_PIN = 10;
 constexpr uint8_t POT_PIN = A2;
 
 constexpr int SERVO9_HOME = 0;
+constexpr int SERVO9_STEP_DEG = 14;
+constexpr int SERVO9_MAX_DEG = 180;
+
 constexpr int SERVO10_HOME = 90;
 constexpr unsigned long SERVO10_STEP_MS = 20;
 constexpr int SERVO10_STEP_DEG = 6;
@@ -29,7 +43,7 @@ constexpr uint8_t STBY_PIN = 6;
 constexpr uint8_t MOTOR_PWM = 120;
 constexpr unsigned long MOTOR_PAUSE_MS = 100;
 
-// 가변저항 및 거리 기록
+// 각도 구간 및 거리 기록
 constexpr int POT_LOW = 170;
 constexpr int POT_HIGH = 853;
 constexpr int BIN_COUNT = 9;
@@ -37,8 +51,6 @@ constexpr int BIN_WIDTH_DEG = 20;
 constexpr int NO_BIN = -1;
 constexpr float NO_DISTANCE = -1.0f;
 constexpr int NO_REPRESENTATIVE = -1;
-
-// 거리 기준의 단위: 0.1cm
 constexpr int RED_LIMIT_TENTHS = 200;
 constexpr int YELLOW_LIMIT_TENTHS = 300;
 
@@ -59,16 +71,93 @@ unsigned long motorPausedAt = 0;
 unsigned long lastPotSampleAt = 0;
 unsigned long lastTelemetryAt = 0;
 
-// 단위: 0.1cm. 예: 185는 18.5cm
 int representativeTenths[BIN_COUNT];
 float visitMinCm = NO_DISTANCE;
 int activeBin = NO_BIN;
 bool pixelsDirty = false;
 
+int servo9CommandAngle = SERVO9_HOME;
+
 int servo10TargetBin = NO_BIN;
 int servo10TargetAngle = SERVO10_HOME;
 int servo10CommandAngle = SERVO10_HOME;
 unsigned long lastServo10StepAt = 0;
+
+// false: 7버튼 꺼짐 / true: 7버튼 켜짐
+bool featuresEnabled = false;
+bool lastRawButton = HIGH;
+bool stableButton = HIGH;
+unsigned long buttonChangedAt = 0;
+
+unsigned long beepStartedAt = 0;
+unsigned long lastBuzzerEdgeUs = 0;
+bool buzzerLevel = LOW;
+
+void setFeaturesEnabled(bool enabled, unsigned long now) {
+  featuresEnabled = enabled;
+
+  // 릴레이 H 점퍼: HIGH에서 켜짐
+  digitalWrite(RELAY_PIN, enabled ? HIGH : LOW);
+
+  // ON/OFF 전환 시 D9 각도 누적을 초기화
+  servo9CommandAngle = SERVO9_HOME;
+  servo9.write(servo9CommandAngle);
+
+  // 켜면 첫 비프 시작, 끄면 즉시 무음
+  beepStartedAt = now;
+  lastBuzzerEdgeUs = micros();
+  buzzerLevel = enabled ? HIGH : LOW;
+  digitalWrite(BUZZER_PIN, buzzerLevel);
+}
+
+void updateButton(unsigned long now) {
+  const bool raw = digitalRead(BUTTON_PIN);
+
+  if (raw != lastRawButton) {
+    lastRawButton = raw;
+    buttonChangedAt = now;
+  }
+
+  if (raw != stableButton && now - buttonChangedAt >= BUTTON_DEBOUNCE_MS) {
+    stableButton = raw;
+    if (stableButton == LOW) {
+      setFeaturesEnabled(!featuresEnabled, now);
+    }
+  }
+}
+
+void updateBuzzer(unsigned long now) {
+  if (!featuresEnabled)
+    return;
+
+  unsigned long elapsed = now - beepStartedAt;
+  if (elapsed >= BEEP_PERIOD_MS) {
+    beepStartedAt += (elapsed / BEEP_PERIOD_MS) * BEEP_PERIOD_MS;
+    elapsed = now - beepStartedAt;
+  }
+
+  const bool sounding = elapsed < BEEP_LENGTH_MS;
+
+  if (!sounding || !PASSIVE_BUZZER) {
+    const bool level = sounding ? HIGH : LOW;
+    if (level != buzzerLevel) {
+      buzzerLevel = level;
+      digitalWrite(BUZZER_PIN, buzzerLevel);
+    }
+    return;
+  }
+
+  const unsigned long nowUs = micros();
+  if (nowUs - lastBuzzerEdgeUs >= BUZZER_HALF_PERIOD_US) {
+    lastBuzzerEdgeUs = nowUs;
+    buzzerLevel = !buzzerLevel;
+    digitalWrite(BUZZER_PIN, buzzerLevel);
+  }
+}
+
+bool isRedDistance(int tenths) {
+  return tenths != NO_REPRESENTATIVE && tenths <= RED_LIMIT_TENTHS;
+}
 
 uint32_t distanceColor(int tenths) {
   if (tenths == NO_REPRESENTATIVE)
@@ -95,10 +184,8 @@ void updateServo10Target() {
 
   for (int i = 0; i < BIN_COUNT; ++i) {
     const int distance = representativeTenths[i];
-
-    if (distance == NO_REPRESENTATIVE || distance > RED_LIMIT_TENTHS) {
+    if (!isRedDistance(distance))
       continue;
-    }
 
     // 최솟값이 같으면 현재 목표 구간을 유지
     if (distance < bestDistance || (distance == bestDistance && i == servo10TargetBin)) {
@@ -107,12 +194,31 @@ void updateServo10Target() {
     }
   }
 
-  if (bestBin == NO_BIN || bestBin == servo10TargetBin)
+  // 빨간 구간이 사라지면 D10 각도는 유지하되 빨간 목표 상태는 해제
+  if (bestBin == NO_BIN) {
+    servo10TargetBin = NO_BIN;
+    return;
+  }
+
+  if (bestBin == servo10TargetBin)
     return;
 
   const int centerAngle = bestBin * BIN_WIDTH_DEG + BIN_WIDTH_DEG / 2;
   servo10TargetAngle = 180 - centerAngle;
   servo10TargetBin = bestBin;
+}
+
+void advanceServo9OnUpdate() {
+  if (!featuresEnabled || servo10TargetBin == NO_BIN)
+    return;
+  if (!isRedDistance(representativeTenths[servo10TargetBin]))
+    return;
+  if (servo9CommandAngle >= SERVO9_MAX_DEG)
+    return;
+
+  const int nextAngle = servo9CommandAngle + SERVO9_STEP_DEG;
+  servo9CommandAngle = min(nextAngle, SERVO9_MAX_DEG);
+  servo9.write(servo9CommandAngle);
 }
 
 void moveServo10(unsigned long now) {
@@ -149,6 +255,7 @@ void updateActiveBin(int adc) {
 
     representativeTenths[activeBin] = newTenths;
     updateServo10Target();
+    advanceServo9OnUpdate();
   }
 
   activeBin = nextBin;
@@ -182,7 +289,6 @@ void updateMotor(unsigned long now) {
     } else if (potValue > POT_HIGH) {
       requestedMotorDirection = MotorDirection::motorForward;
     }
-    // 170~853에서는 새 방향을 지정하지 않음
   }
 
   if (motorReversing) {
@@ -204,6 +310,12 @@ void updateMotor(unsigned long now) {
 void printTelemetry(unsigned long now) {
   if (now - lastTelemetryAt < TELEMETRY_MS)
     return;
+
+  // 부저가 울리는 동안 초음파 측정과 시리얼 출력을 잠시 미룸
+  if (PASSIVE_BUZZER && featuresEnabled && now - beepStartedAt < BEEP_LENGTH_MS) {
+    return;
+  }
+
   lastTelemetryAt = now;
 
   const int adcAtTrigger = analogRead(POT_PIN);
@@ -252,6 +364,12 @@ void printTelemetry(unsigned long now) {
 }
 
 void setup() {
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  digitalWrite(RELAY_PIN, LOW);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  pinMode(BUZZER_PIN, OUTPUT);
+
   Serial.begin(9600);
 
   for (int i = 0; i < BIN_COUNT; ++i) {
@@ -264,7 +382,6 @@ void setup() {
   pixels.show();
 
   pinMode(POT_PIN, INPUT);
-
   pinMode(TRIG_PIN, OUTPUT);
   digitalWrite(TRIG_PIN, LOW);
   pinMode(ECHO_PIN, INPUT);
@@ -287,6 +404,8 @@ void setup() {
 void loop() {
   const unsigned long now = millis();
 
+  updateButton(now);
+  updateBuzzer(now);
   updateMotor(now);
   moveServo10(now);
   printTelemetry(now);
