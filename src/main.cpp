@@ -2,6 +2,7 @@
 #include <Servo.h>
 #include <Adafruit_NeoPixel.h>
 #include <DHT.h>
+#include <string.h>
 
 // D7 버튼, D8 릴레이, A3 부저
 constexpr uint8_t BUTTON_PIN = 7;
@@ -54,15 +55,13 @@ constexpr unsigned long MOTOR_PAUSE_MS = 100;
 constexpr int POT_LOW = 170;
 constexpr int POT_HIGH = 853;
 constexpr int BIN_COUNT = 9;
-constexpr int BIN_WIDTH_DEG = 20;
 constexpr int NO_BIN = -1;
 constexpr float NO_DISTANCE = -1.0f;
 constexpr int NO_REPRESENTATIVE = -1;
-constexpr int RED_LIMIT_TENTHS = 200;
-constexpr int YELLOW_LIMIT_TENTHS = 300;
-constexpr unsigned long POT_SAMPLE_MS = 10;
+constexpr int RED_LIMIT_TENTHS = 200;    // 20.0cm 이하: 최솟값 비교 대상
+constexpr int YELLOW_LIMIT_TENTHS = 300; // 30.0cm
+constexpr unsigned long POT_SAMPLE_MS = 50;
 constexpr unsigned long TELEMETRY_MS = 100;
-constexpr unsigned long SERIAL_PRINT_MS = 200;
 
 Servo servo9;
 Servo servo10;
@@ -79,14 +78,22 @@ unsigned long motorPausedAt = 0;
 unsigned long lastPotSampleAt = 0;
 unsigned long lastTelemetryAt = 0;
 unsigned long lastEnvSampleAt = 0;
-unsigned long lastSerialPrintAt = 0;
 
 float latestTemperatureC = NAN;
 float latestHumidity = NAN;
 int latestLightAdc = 0;
 
-int representativeTenths[BIN_COUNT];
+// status 응답에는 마지막 초음파 측정 시점의 P와 D를 사용
+int latestAdcAtTrigger = 0;
+unsigned long latestEchoUs = 0;
+bool hasUltrasonicSample = false;
+
+int representativeTenths[BIN_COUNT];  // MIN20 표시 및 LED 색상 비교용
+float representativeMinCm[BIN_COUNT]; // 반올림 전 거리: D10 목표 비교용
+int representativeMinAdc[BIN_COUNT];  // 구간 최솟값 측정 시점의 A2 값
+
 float visitMinCm = NO_DISTANCE;
+int visitMinAdc = 0;
 int activeBin = NO_BIN;
 bool pixelsDirty = false;
 
@@ -126,13 +133,16 @@ void setStatusLeds(bool on) {
 }
 
 void setFeaturesEnabled(bool enabled, unsigned long now) {
+  if (featuresEnabled == enabled)
+    return;
+
   featuresEnabled = enabled;
   digitalWrite(RELAY_PIN, enabled ? HIGH : LOW); // 릴레이 H 점퍼
 
   servo9CommandAngle = SERVO9_HOME;
   servo9.write(servo9CommandAngle);
 
-  // 꺼짐: 90°로 복귀. 켜짐: 저장된 거리로 목표를 다시 계산.
+  // 꺼짐: 90°로 복귀. 켜짐: 저장된 측정값으로 목표를 다시 계산.
   servo10TargetBin = NO_BIN;
   servo10TargetAngle = SERVO10_HOME;
   if (enabled) {
@@ -146,6 +156,8 @@ void setFeaturesEnabled(bool enabled, unsigned long now) {
 
   statusLedsChangedAt = now;
   setStatusLeds(enabled);
+
+  Serial.println(enabled ? F("Activated") : F("Deactivated"));
 }
 
 void updateStatusLeds(unsigned long now) {
@@ -209,6 +221,7 @@ bool passiveBeepInProgress(unsigned long now) {
 }
 
 bool isRedDistance(int tenths) {
+  // 기존 서보 추적 조건과 동일: 유효한 20.0cm 이하 값
   return tenths != NO_REPRESENTATIVE && tenths <= RED_LIMIT_TENTHS;
 }
 
@@ -219,7 +232,38 @@ uint32_t distanceColor(int tenths) {
     return pixels.Color(0, 255, 0, 0);
   if (tenths > RED_LIMIT_TENTHS)
     return pixels.Color(255, 255, 0, 0);
-  return pixels.Color(255, 0, 0, 0);
+  return pixels.Color(255, 96, 0, 0); // 20.0cm 이하의 기본색: 주황
+}
+
+void refreshDistanceLeds() {
+  static int previousRedBin = NO_BIN;
+  int bestBin = NO_BIN;
+  int bestTenths = RED_LIMIT_TENTHS + 1;
+
+  for (int i = 0; i < BIN_COUNT; ++i) {
+    const int tenths = representativeTenths[i];
+    const int ledIndex = BIN_COUNT - 1 - i; // 구간 0~8 → LED 8~0
+
+    // 기존 빨간 LED도 현재 거리의 기본색으로 되돌림
+    pixels.setPixelColor(ledIndex, distanceColor(tenths));
+
+    if (!isRedDistance(tenths))
+      continue;
+
+    // MIN20 표시값으로 비교. 동점이면 이전 빨간 구간 유지.
+    if (tenths < bestTenths || (tenths == bestTenths && i == previousRedBin)) {
+      bestTenths = tenths;
+      bestBin = i;
+    }
+  }
+
+  if (bestBin != NO_BIN) {
+    const int ledIndex = BIN_COUNT - 1 - bestBin;
+    pixels.setPixelColor(ledIndex, pixels.Color(255, 0, 0, 0));
+  }
+
+  previousRedBin = bestBin;
+  pixelsDirty = true;
 }
 
 int angleBin(int adc) {
@@ -232,21 +276,22 @@ int angleBin(int adc) {
 }
 
 void updateServo10Target() {
-  // 꺼짐 상태에서는 거리 갱신으로 90° 복귀 목표를 덮어쓰지 않음
   if (!featuresEnabled)
     return;
 
   int bestBin = NO_BIN;
-  int bestDistance = RED_LIMIT_TENTHS + 1;
+  float bestCm = 0.0f;
 
   for (int i = 0; i < BIN_COUNT; ++i) {
-    const int distance = representativeTenths[i];
-    if (!isRedDistance(distance))
+    if (!isRedDistance(representativeTenths[i]))
       continue;
 
-    if (distance < bestDistance || (distance == bestDistance && i == servo10TargetBin)) {
+    // D10은 기존처럼 반올림 전 거리로 비교
+    const float distanceCm = representativeMinCm[i];
+    if (bestBin == NO_BIN || distanceCm < bestCm ||
+        (distanceCm == bestCm && i == servo10TargetBin)) {
       bestBin = i;
-      bestDistance = distance;
+      bestCm = distanceCm;
     }
   }
 
@@ -255,11 +300,12 @@ void updateServo10Target() {
     return;
   }
 
-  if (bestBin == servo10TargetBin)
-    return;
+  constexpr long adcSpan = POT_HIGH - POT_LOW;
+  const long scaledAngle = (POT_HIGH - representativeMinAdc[bestBin]) * 180L;
+  const int measuredAngle = static_cast<int>((scaledAngle + adcSpan / 2) / adcSpan);
 
-  const int centerAngle = bestBin * BIN_WIDTH_DEG + BIN_WIDTH_DEG / 2;
-  servo10TargetAngle = 180 - centerAngle; // D10의 회전 방향 반전 유지
+  // 최솟값 측정 시점의 각도를 사용하며 D10의 방향 반전은 유지
+  servo10TargetAngle = 180 - measuredAngle;
   servo10TargetBin = bestBin;
 }
 
@@ -295,18 +341,15 @@ void updateActiveBin(int adc) {
   if (nextBin == activeBin)
     return;
 
-  // 구간을 벗어날 때 해당 구간의 거리 최솟값을 확정
+  // 구간을 벗어날 때 거리 최솟값과 그때의 A2 값을 함께 확정
   if (activeBin != NO_BIN && visitMinCm != NO_DISTANCE) {
     const int newTenths = static_cast<int>(visitMinCm * 10.0f + 0.5f);
-    const uint32_t newColor = distanceColor(newTenths);
-
-    if (newColor != distanceColor(representativeTenths[activeBin])) {
-      const int ledIndex = BIN_COUNT - 1 - activeBin; // 구간 0~8 → LED 8~0
-      pixels.setPixelColor(ledIndex, newColor);
-      pixelsDirty = true;
-    }
 
     representativeTenths[activeBin] = newTenths;
+    representativeMinCm[activeBin] = visitMinCm;
+    representativeMinAdc[activeBin] = visitMinAdc;
+
+    refreshDistanceLeds();
     updateServo10Target();
     advanceServo9OnUpdate();
   }
@@ -372,7 +415,7 @@ void updateEnvironment(unsigned long now) {
   latestLightAdc = analogRead(LIGHT_PIN);
 }
 
-void printTelemetry(unsigned long now) {
+void updateUltrasonic(unsigned long now) {
   if (now - lastTelemetryAt < TELEMETRY_MS)
     return;
   if (passiveBeepInProgress(now))
@@ -380,8 +423,8 @@ void printTelemetry(unsigned long now) {
 
   lastTelemetryAt = now;
 
-  const int adcAtTrigger = analogRead(POT_PIN);
-  updateActiveBin(adcAtTrigger);
+  latestAdcAtTrigger = analogRead(POT_PIN);
+  updateActiveBin(latestAdcAtTrigger);
 
   digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
@@ -389,18 +432,19 @@ void printTelemetry(unsigned long now) {
   delayMicroseconds(10);
   digitalWrite(TRIG_PIN, LOW);
 
-  const unsigned long echoUs = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
-  const float distanceCm = echoUs * 0.0343f / 2.0f;
+  latestEchoUs = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
+  hasUltrasonicSample = true;
 
-  if (echoUs != 0 && activeBin != NO_BIN && distanceCm >= 2.0f && distanceCm <= 400.0f &&
+  const float distanceCm = latestEchoUs * 0.0343f / 2.0f;
+
+  if (latestEchoUs != 0 && activeBin != NO_BIN && distanceCm >= 2.0f && distanceCm <= 400.0f &&
       (visitMinCm == NO_DISTANCE || distanceCm < visitMinCm)) {
     visitMinCm = distanceCm;
+    visitMinAdc = latestAdcAtTrigger;
   }
+}
 
-  if (now - lastSerialPrintAt < SERIAL_PRINT_MS)
-    return;
-  lastSerialPrintAt = now;
-
+void printStatus() {
   Serial.print(F("Temp: "));
   if (isnan(latestTemperatureC)) {
     Serial.print(F("--"));
@@ -434,14 +478,68 @@ void printTelemetry(unsigned long now) {
   }
 
   Serial.print(F("] | P: "));
-  Serial.print(adcAtTrigger);
+  if (hasUltrasonicSample) {
+    Serial.print(latestAdcAtTrigger);
+  } else {
+    Serial.print(F("--"));
+  }
 
   Serial.print(F(" | D: "));
-  if (echoUs == 0) {
+  if (!hasUltrasonicSample) {
+    Serial.println(F("--"));
+  } else if (latestEchoUs == 0) {
     Serial.println(F("timeout"));
   } else {
-    Serial.print(distanceCm, 1);
+    Serial.print(latestEchoUs * 0.0343f / 2.0f, 1);
     Serial.println(F(" cm"));
+  }
+}
+
+void updateSerialCommand() {
+  static char command[7]; // "status" 6글자 + 문자열 끝 '\0'
+  static uint8_t length = 0;
+  static bool overflow = false;
+
+  // 수동 부저가 울리는 동안에는 시리얼 처리를 잠시 미룸
+  if (passiveBeepInProgress(millis()))
+    return;
+
+  while (Serial.available() > 0) {
+    const char c = static_cast<char>(Serial.read());
+
+    if (c == '\r' || c == '\n') {
+      command[length] = '\0';
+
+      const bool isStatus = !overflow && strcmp(command, "status") == 0;
+      const bool turnOn = !overflow && strcmp(command, "on") == 0;
+      const bool turnOff = !overflow && strcmp(command, "off") == 0;
+
+      length = 0;
+      overflow = false;
+
+      if (isStatus) {
+        printStatus();
+        return;
+      }
+
+      if (turnOn && !featuresEnabled) {
+        setFeaturesEnabled(true, millis());
+        return;
+      }
+
+      if (turnOff && featuresEnabled) {
+        setFeaturesEnabled(false, millis());
+        return;
+      }
+
+      // 빈 줄, 알 수 없는 명령, 현재 상태와 같은 명령은 무시
+    } else if (!overflow) {
+      if (length < sizeof(command) - 1) {
+        command[length++] = c;
+      } else {
+        overflow = true;
+      }
+    }
   }
 }
 
@@ -496,11 +594,12 @@ void loop() {
   updateStatusLeds(now);
   updateMotor(now);
 
-  // 꺼짐 상태에서도 이 함수가 실행되어야 D10이 90°로 복귀함
+  // 꺼짐 상태에서도 실행해야 D10이 90°로 복귀함
   moveServo10(now);
 
   updateEnvironment(now);
-  printTelemetry(millis());
+  updateUltrasonic(millis());
+  updateSerialCommand();
 
   if (pixelsDirty) {
     pixels.show();
