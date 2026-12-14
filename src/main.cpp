@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Servo.h>
 #include <Adafruit_NeoPixel.h>
+#include <DHT.h>
 
 // D7 버튼, D8 릴레이, A3 부저
 constexpr uint8_t BUTTON_PIN = 7;
@@ -12,15 +13,19 @@ constexpr unsigned long BEEP_LENGTH_MS = 100;
 constexpr bool PASSIVE_BUZZER = true;
 constexpr unsigned long BUZZER_HALF_PERIOD_US = 500;
 
-// 서보와 가변저항
+// 환경 센서
+constexpr uint8_t DHT_PIN = A1;
+constexpr uint8_t LIGHT_PIN = A5;
+constexpr int LIGHT_THRESHOLD = 512;
+constexpr unsigned long ENV_SAMPLE_MS = 2000;
+
+// 서보 및 가변저항
 constexpr uint8_t SERVO9_PIN = 9;
 constexpr uint8_t SERVO10_PIN = 10;
 constexpr uint8_t POT_PIN = A2;
-
 constexpr int SERVO9_HOME = 0;
 constexpr int SERVO9_STEP_DEG = 14;
 constexpr int SERVO9_MAX_DEG = 180;
-
 constexpr int SERVO10_HOME = 90;
 constexpr unsigned long SERVO10_STEP_MS = 20;
 constexpr int SERVO10_STEP_DEG = 6;
@@ -30,10 +35,12 @@ constexpr uint8_t TRIG_PIN = A0;
 constexpr uint8_t ECHO_PIN = 12;
 constexpr unsigned long ECHO_TIMEOUT_US = 25000;
 
-// NeoPixel
+// NeoPixel: LED 0~8은 거리, LED 9~15는 7버튼 상태
 constexpr uint8_t PIXEL_PIN = 11;
 constexpr uint8_t PIXEL_COUNT = 16;
 constexpr uint8_t PIXEL_BRIGHTNESS = 32;
+constexpr uint8_t STATUS_LED_FIRST = 9;
+constexpr unsigned long STATUS_BLINK_MS = 500;
 
 // TB6612FNG
 constexpr uint8_t PWMA_PIN = 3;
@@ -53,13 +60,14 @@ constexpr float NO_DISTANCE = -1.0f;
 constexpr int NO_REPRESENTATIVE = -1;
 constexpr int RED_LIMIT_TENTHS = 200;
 constexpr int YELLOW_LIMIT_TENTHS = 300;
-
 constexpr unsigned long POT_SAMPLE_MS = 10;
 constexpr unsigned long TELEMETRY_MS = 100;
+constexpr unsigned long SERIAL_PRINT_MS = 200;
 
 Servo servo9;
 Servo servo10;
 Adafruit_NeoPixel pixels(PIXEL_COUNT, PIXEL_PIN, NEO_GRBW + NEO_KHZ800);
+DHT dht(DHT_PIN, DHT22);
 
 enum class MotorDirection { motorForward, motorBackward };
 
@@ -70,14 +78,22 @@ bool motorReversing = false;
 unsigned long motorPausedAt = 0;
 unsigned long lastPotSampleAt = 0;
 unsigned long lastTelemetryAt = 0;
+unsigned long lastEnvSampleAt = 0;
+unsigned long lastSerialPrintAt = 0;
+
+float latestTemperatureC = NAN;
+float latestHumidity = NAN;
+int latestLightAdc = 0;
 
 int representativeTenths[BIN_COUNT];
 float visitMinCm = NO_DISTANCE;
 int activeBin = NO_BIN;
 bool pixelsDirty = false;
 
-int servo9CommandAngle = SERVO9_HOME;
+bool statusLedsOn = false;
+unsigned long statusLedsChangedAt = 0;
 
+int servo9CommandAngle = SERVO9_HOME;
 int servo10TargetBin = NO_BIN;
 int servo10TargetAngle = SERVO10_HOME;
 int servo10CommandAngle = SERVO10_HOME;
@@ -93,21 +109,53 @@ unsigned long beepStartedAt = 0;
 unsigned long lastBuzzerEdgeUs = 0;
 bool buzzerLevel = LOW;
 
+void updateServo10Target();
+
+void setStatusLeds(bool on) {
+  if (statusLedsOn == on)
+    return;
+
+  statusLedsOn = on;
+  const uint32_t color = on ? pixels.Color(255, 0, 0, 0) : pixels.Color(0, 0, 0, 0);
+
+  for (uint8_t i = STATUS_LED_FIRST; i < PIXEL_COUNT; ++i) {
+    pixels.setPixelColor(i, color);
+  }
+
+  pixelsDirty = true;
+}
+
 void setFeaturesEnabled(bool enabled, unsigned long now) {
   featuresEnabled = enabled;
+  digitalWrite(RELAY_PIN, enabled ? HIGH : LOW); // 릴레이 H 점퍼
 
-  // 릴레이 H 점퍼: HIGH에서 켜짐
-  digitalWrite(RELAY_PIN, enabled ? HIGH : LOW);
-
-  // ON/OFF 전환 시 D9 각도 누적을 초기화
   servo9CommandAngle = SERVO9_HOME;
   servo9.write(servo9CommandAngle);
 
-  // 켜면 첫 비프 시작, 끄면 즉시 무음
+  // 꺼짐: 90°로 복귀. 켜짐: 저장된 거리로 목표를 다시 계산.
+  servo10TargetBin = NO_BIN;
+  servo10TargetAngle = SERVO10_HOME;
+  if (enabled) {
+    updateServo10Target();
+  }
+
   beepStartedAt = now;
   lastBuzzerEdgeUs = micros();
   buzzerLevel = enabled ? HIGH : LOW;
   digitalWrite(BUZZER_PIN, buzzerLevel);
+
+  statusLedsChangedAt = now;
+  setStatusLeds(enabled);
+}
+
+void updateStatusLeds(unsigned long now) {
+  if (!featuresEnabled)
+    return;
+  if (now - statusLedsChangedAt < STATUS_BLINK_MS)
+    return;
+
+  statusLedsChangedAt = now;
+  setStatusLeds(!statusLedsOn);
 }
 
 void updateButton(unsigned long now) {
@@ -147,12 +195,17 @@ void updateBuzzer(unsigned long now) {
     return;
   }
 
+  // tone()을 쓰지 않아 D3 모터 PWM 설정을 유지
   const unsigned long nowUs = micros();
   if (nowUs - lastBuzzerEdgeUs >= BUZZER_HALF_PERIOD_US) {
     lastBuzzerEdgeUs = nowUs;
     buzzerLevel = !buzzerLevel;
     digitalWrite(BUZZER_PIN, buzzerLevel);
   }
+}
+
+bool passiveBeepInProgress(unsigned long now) {
+  return PASSIVE_BUZZER && featuresEnabled && now - beepStartedAt < BEEP_LENGTH_MS;
 }
 
 bool isRedDistance(int tenths) {
@@ -179,6 +232,10 @@ int angleBin(int adc) {
 }
 
 void updateServo10Target() {
+  // 꺼짐 상태에서는 거리 갱신으로 90° 복귀 목표를 덮어쓰지 않음
+  if (!featuresEnabled)
+    return;
+
   int bestBin = NO_BIN;
   int bestDistance = RED_LIMIT_TENTHS + 1;
 
@@ -187,14 +244,12 @@ void updateServo10Target() {
     if (!isRedDistance(distance))
       continue;
 
-    // 최솟값이 같으면 현재 목표 구간을 유지
     if (distance < bestDistance || (distance == bestDistance && i == servo10TargetBin)) {
       bestBin = i;
       bestDistance = distance;
     }
   }
 
-  // 빨간 구간이 사라지면 D10 각도는 유지하되 빨간 목표 상태는 해제
   if (bestBin == NO_BIN) {
     servo10TargetBin = NO_BIN;
     return;
@@ -204,7 +259,7 @@ void updateServo10Target() {
     return;
 
   const int centerAngle = bestBin * BIN_WIDTH_DEG + BIN_WIDTH_DEG / 2;
-  servo10TargetAngle = 180 - centerAngle;
+  servo10TargetAngle = 180 - centerAngle; // D10의 회전 방향 반전 유지
   servo10TargetBin = bestBin;
 }
 
@@ -231,7 +286,6 @@ void moveServo10(unsigned long now) {
 
   const int remaining = servo10TargetAngle - servo10CommandAngle;
   const int step = constrain(remaining, -SERVO10_STEP_DEG, SERVO10_STEP_DEG);
-
   servo10CommandAngle += step;
   servo10.write(servo10CommandAngle);
 }
@@ -247,8 +301,7 @@ void updateActiveBin(int adc) {
     const uint32_t newColor = distanceColor(newTenths);
 
     if (newColor != distanceColor(representativeTenths[activeBin])) {
-      // 구간 0~8 → LED 8~0
-      const int ledIndex = BIN_COUNT - 1 - activeBin;
+      const int ledIndex = BIN_COUNT - 1 - activeBin; // 구간 0~8 → LED 8~0
       pixels.setPixelColor(ledIndex, newColor);
       pixelsDirty = true;
     }
@@ -307,14 +360,23 @@ void updateMotor(unsigned long now) {
   }
 }
 
+void updateEnvironment(unsigned long now) {
+  if (now - lastEnvSampleAt < ENV_SAMPLE_MS)
+    return;
+  if (passiveBeepInProgress(now))
+    return;
+
+  lastEnvSampleAt = now;
+  latestHumidity = dht.readHumidity();
+  latestTemperatureC = dht.readTemperature();
+  latestLightAdc = analogRead(LIGHT_PIN);
+}
+
 void printTelemetry(unsigned long now) {
   if (now - lastTelemetryAt < TELEMETRY_MS)
     return;
-
-  // 부저가 울리는 동안 초음파 측정과 시리얼 출력을 잠시 미룸
-  if (PASSIVE_BUZZER && featuresEnabled && now - beepStartedAt < BEEP_LENGTH_MS) {
+  if (passiveBeepInProgress(now))
     return;
-  }
 
   lastTelemetryAt = now;
 
@@ -328,23 +390,33 @@ void printTelemetry(unsigned long now) {
   digitalWrite(TRIG_PIN, LOW);
 
   const unsigned long echoUs = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT_US);
+  const float distanceCm = echoUs * 0.0343f / 2.0f;
 
-  Serial.print(F("A2 ADC: "));
-  Serial.print(adcAtTrigger);
-  Serial.print(F(" | Distance: "));
-
-  if (echoUs == 0) {
-    Serial.print(F("timeout"));
-  } else {
-    const float distanceCm = echoUs * 0.0343f / 2.0f;
-    Serial.print(distanceCm, 1);
-    Serial.print(F(" cm"));
-
-    if (activeBin != NO_BIN && distanceCm >= 2.0f && distanceCm <= 400.0f &&
-        (visitMinCm == NO_DISTANCE || distanceCm < visitMinCm)) {
-      visitMinCm = distanceCm;
-    }
+  if (echoUs != 0 && activeBin != NO_BIN && distanceCm >= 2.0f && distanceCm <= 400.0f &&
+      (visitMinCm == NO_DISTANCE || distanceCm < visitMinCm)) {
+    visitMinCm = distanceCm;
   }
+
+  if (now - lastSerialPrintAt < SERIAL_PRINT_MS)
+    return;
+  lastSerialPrintAt = now;
+
+  Serial.print(F("Temp: "));
+  if (isnan(latestTemperatureC)) {
+    Serial.print(F("--"));
+  } else {
+    Serial.print(latestTemperatureC, 1);
+  }
+
+  Serial.print(F(" C | Humidity: "));
+  if (isnan(latestHumidity)) {
+    Serial.print(F("--"));
+  } else {
+    Serial.print(latestHumidity, 1);
+  }
+
+  Serial.print(F(" %RH | Light: "));
+  Serial.print(latestLightAdc >= LIGHT_THRESHOLD ? F("Bright") : F("dark"));
 
   Serial.print(F(" | MIN20 (cm): ["));
   for (int i = 0; i < BIN_COUNT; ++i) {
@@ -360,7 +432,17 @@ void printTelemetry(unsigned long now) {
       Serial.print(tenths % 10);
     }
   }
-  Serial.println(']');
+
+  Serial.print(F("] | P: "));
+  Serial.print(adcAtTrigger);
+
+  Serial.print(F(" | D: "));
+  if (echoUs == 0) {
+    Serial.println(F("timeout"));
+  } else {
+    Serial.print(distanceCm, 1);
+    Serial.println(F(" cm"));
+  }
 }
 
 void setup() {
@@ -371,6 +453,11 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
 
   Serial.begin(9600);
+
+  dht.begin();
+  lastEnvSampleAt = millis();
+  pinMode(LIGHT_PIN, INPUT);
+  latestLightAdc = analogRead(LIGHT_PIN);
 
   for (int i = 0; i < BIN_COUNT; ++i) {
     representativeTenths[i] = NO_REPRESENTATIVE;
@@ -406,9 +493,14 @@ void loop() {
 
   updateButton(now);
   updateBuzzer(now);
+  updateStatusLeds(now);
   updateMotor(now);
+
+  // 꺼짐 상태에서도 이 함수가 실행되어야 D10이 90°로 복귀함
   moveServo10(now);
-  printTelemetry(now);
+
+  updateEnvironment(now);
+  printTelemetry(millis());
 
   if (pixelsDirty) {
     pixels.show();
